@@ -566,6 +566,9 @@ func New(layer uintptr) (r *Renderer, err error) {
 		send(ml, "setAutoresizingMask:", layerWidthSizable|layerHeightSizable)
 		send(layer, "addSublayer:", ml)
 		r.layer, r.superlayer = ml, layer
+		if extendedSRGB != 0 && respondsTo(layer, "delegate") && send(layer, "delegate") != 0 {
+			r.SetWide(true)
+		}
 	})
 	if err != nil {
 		r.Release()
@@ -1728,11 +1731,12 @@ func (r *Renderer) render(s *scene.Scene) error {
 		scale /= float64(s.Zoom)
 	}
 	changes := r.layerChanges(s, scale)
+	fullScreen := r.inFullScreen()
 	if r.pending.cb != 0 {
 		// A frame not paced by the display, as a resize's, draws after
 		// the one waiting for its drawable, which fetches none for it
 		// when it takes its own.
-		if err := r.finishPending(!changes && !hasHoles(s) && !r.holes); err != nil {
+		if err := r.finishPending(!changes && !hasHoles(s) && !r.holes && !fullScreen); err != nil {
 			return err
 		}
 	}
@@ -1740,19 +1744,19 @@ func (r *Renderer) render(s *scene.Scene) error {
 		// No drawable is being fetched while the layer changes.
 		r.pre.wait()
 	}
+	wide := r.wide || r.layerWide
 	r.cur = &r.formats[0]
-	if r.wide {
+	if wide {
 		r.cur = &r.formats[1]
 	}
-	changed := r.setLayerWide(r.wide)
+	changed := r.setLayerWide(wide)
 	changed = r.fit(s.Width, s.Height, scale) || changed
-	// A frame changing the layer, or showing web views, which move with
-	// the window's other changes, presents with the Core Animation
-	// transaction, so that they show together, as during a live resize.
-	// Others present as soon as the GPU has them, sparing a commit of the
-	// transaction for each.
+	// A frame changing the layer, showing web views, or presenting in macOS
+	// native full screen commits with the Core Animation transaction, so
+	// WindowServer composites Space transitions atomically without dropping
+	// a frame.
 	holes := hasHoles(s)
-	sync := changed || holes || r.holes
+	sync := changed || holes || r.holes || fullScreen
 	r.holes = holes
 	if sync {
 		// A drawable fetched before the layer changed, or to present
@@ -1764,9 +1768,9 @@ func (r *Renderer) render(s *scene.Scene) error {
 	if changed {
 		r.forgetFrames()
 	}
-	r.diff.Wide = r.wide
+	r.diff.Wide = wide
 	damage, known := r.diff.Diff(s)
-	if known && len(damage) == 0 && !sync {
+	if known && len(damage) == 0 && !changed && !holes && !r.holes {
 		r.redrew = redrewNothing
 		return nil
 	}
@@ -1778,6 +1782,11 @@ func (r *Renderer) render(s *scene.Scene) error {
 	var drawable id
 	cb, err := r.drawFrame(s, damage, known, func() id {
 		if sync != r.synced {
+			if !sync {
+				// Finish the transaction-presented frame on the GPU before
+				// switching the layer back to direct presentation.
+				r.waitLast()
+			}
 			on := uintptr(0)
 			if sync {
 				on = 1
@@ -2009,6 +2018,46 @@ func (r *Renderer) trimIfIdle() {
 	r.trim()
 }
 
+// inFullScreen reports whether the layer belongs to a full-screen NSWindow.
+// Shrinking a full-screen layer's drawables to 1×1 while occluded on another
+// Space tears down its swapchain; restoring drawableSize on Space return and
+// flipping presentsWithTransaction on the next animation tick can drop the
+// layer for one VSync.
+func (r *Renderer) inFullScreen() bool {
+	if r.superlayer == 0 || !respondsTo(r.superlayer, "delegate") {
+		return false
+	}
+	view := send(r.superlayer, "delegate")
+	if view == 0 || !respondsTo(view, "window") {
+		return false
+	}
+	win := send(view, "window")
+	const styleFullScreen = 1 << 14 // NSWindowStyleMaskFullScreen
+	return win != 0 && respondsTo(win, "styleMask") && send(win, "styleMask")&styleFullScreen != 0
+}
+
+// Hidden drops any pending frame and prefetched drawable when the surface
+// leaves the screen, so no stale CAMetalDrawable is held across a Space switch.
+func (r *Renderer) Hidden() {
+	if r.layer == 0 {
+		return
+	}
+	pool(r.dropPending)
+	r.pre.drain()
+}
+
+// Shown forgets cached drawable ages when the surface returns to the screen,
+// so the next frames draw whole with loadActionClear rather than partially
+// over IOSurfaces WindowServer may have recycled during a Space switch.
+func (r *Renderer) Shown() {
+	if r.layer == 0 {
+		return
+	}
+	pool(r.dropPending)
+	r.pre.drain()
+	r.forgetFrames()
+}
+
 // trim gives back the drawables the layer does not show. Shrinking them
 // frees those, and Core Animation keeps showing the last frame; the next
 // makes them again at full size.
@@ -2018,18 +2067,24 @@ func (r *Renderer) trim() {
 	}
 	pool(r.dropPending)
 	r.pre.drain()
+	fullScreen := false
 	pool(func() {
 		r.waitLast()
-		r.releaseTextures()
-		r.ages.Reset()
-		r.diff.Release()
-		tx := class("CATransaction")
-		send(tx, "begin")
-		send(tx, "setDisableActions:", 1)
-		msgSetSize(r.layer, sel("setDrawableSize:"), cgSize{1, 1})
-		send(tx, "commit")
+		fullScreen = r.inFullScreen()
+		if !fullScreen {
+			r.releaseTextures()
+			r.ages.Reset()
+			r.diff.Release()
+			tx := class("CATransaction")
+			send(tx, "begin")
+			send(tx, "setDisableActions:", 1)
+			msgSetSize(r.layer, sel("setDrawableSize:"), cgSize{1, 1})
+			send(tx, "commit")
+		}
 	})
-	r.trimmed = true
+	if !fullScreen {
+		r.trimmed = true
+	}
 }
 
 // renderOffscreen draws s into a texture of its own and returns its

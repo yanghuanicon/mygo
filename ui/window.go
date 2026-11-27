@@ -346,6 +346,16 @@ func (h *windowHost) event(ev platform.SurfaceEvent) bool {
 			r.Invalidate()
 		}
 	}
+	if ev.Kind == platform.SurfaceHidden {
+		if r, ok := h.gpu.(interface{ Hidden() }); ok {
+			r.Hidden()
+		}
+	}
+	if ev.Kind == platform.SurfaceShown {
+		if r, ok := h.gpu.(interface{ Shown() }); ok {
+			r.Shown()
+		}
+	}
 	if ev.Kind == platform.SurfaceFrame {
 		if ev.Paced && h.waitDisplay(time.Now()) {
 			return true
